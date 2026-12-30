@@ -222,10 +222,11 @@ select, input { padding: 9px 12px; border: 1px solid #d1d5db; border-radius: 6px
         <div class="controls">
             <button class="action" id="add_gate">+ Add gate</button>
             <button class="action" id="save_circuit">Save to History</button>
+            <button class="action" id="reset_memory" hidden>Reset memory</button>
             <span class="hint" id="builder_msg" aria-live="polite"></span>
         </div>
         <div class="stage" id="builder_stage"></div>
-        <p class="hint">Click an input switch, or a truth table row, to change the inputs.</p>
+        <p class="hint" id="builder_hint" aria-live="polite"></p>
         <div class="table-wrap" id="builder_table"></div>
     </section>
 
@@ -262,7 +263,7 @@ select, input { padding: 9px 12px; border: 1px solid #d1d5db; border-radius: 6px
 
     <section class="page-panel" id="updates_view" hidden>
         <h2>Project Update Log</h2>
-        <ul><li><strong>December 27, 2026:</strong> Added the gate simulator, circuit builder, expression solver, gate quiz with Easy, Medium and Hard levels, datasheet and local history.</li></ul>
+        <ul><li><strong>December 30, 2026:</strong> Circuit Builder now supports feedback loops, with SR latch, D latch and oscillator examples.</li><li><strong>December 27, 2026:</strong> Added the gate simulator, circuit builder, expression solver, gate quiz with Easy, Medium and Hard levels, datasheet and local history.</li></ul>
     </section>
 </main>
 
@@ -305,7 +306,28 @@ function evaluate(c, bits) {
     c.gates.forEach(g => out.push(TYPES[g.type].f(...g.src.slice(0, TYPES[g.type].n).map(value))));
     return { out, value };
 }
+// a wire is feedback when a gate reads itself or a later gate
+const hasFeedback = c => c.gates.some((x, i) => x.src.slice(0, TYPES[x.type].n).some(s => typeof s === 'number' && s >= i));
+// with feedback the output depends on what came before: update one gate at a time until nothing changes
+function settle(c, bits, previous) {
+    const out = c.gates.map((_, i) => previous[i] || 0);
+    const value = s => typeof s === 'number' ? out[s] : bits[c.inputs.indexOf(s)];
+    let changed = [];
+    for (let pass = 0; pass < 60; pass++) {
+        changed = [];
+        c.gates.forEach((x, i) => {
+            const v = TYPES[x.type].f(...x.src.slice(0, TYPES[x.type].n).map(value));
+            if (v !== out[i]) { out[i] = v; changed.push(i); }
+        });
+        if (!changed.length) break;
+    }
+    return { out, value, unstable: changed };
+}
 function outputsOf(c) {
+    if (hasFeedback(c)) {
+        const named = Object.keys(c.names || {}).map(Number);
+        return named.length ? named : c.gates.map((_, i) => i);
+    }
     const used = new Set();
     c.gates.forEach(g => g.src.slice(0, TYPES[g.type].n).forEach(s => typeof s === 'number' && used.add(s)));
     return c.gates.map((g, i) => i).filter(i => !used.has(i));
@@ -313,17 +335,18 @@ function outputsOf(c) {
 function outputName(c, i, outs) {
     return (c.names && c.names[i]) || (outs.length === 1 ? 'Out' : 'G' + (i + 1));
 }
-function drawCircuit(stage, c, bits, onToggle) {
-    const { out, value } = evaluate(c, bits);
+function drawCircuit(stage, c, bits, onToggle, sim) {
+    const { out, value, unstable = [] } = sim || evaluate(c, bits);
+    const shaky = s => typeof s === 'number' && unstable.includes(s);
     const depth = [], pos = [], columns = {};
-    c.gates.forEach((g, i) => depth[i] = 1 + Math.max(0, ...g.src.slice(0, TYPES[g.type].n).map(s => typeof s === 'number' ? depth[s] : 0)));
+    c.gates.forEach((g, i) => depth[i] = 1 + Math.max(0, ...g.src.slice(0, TYPES[g.type].n).map(s => typeof s === 'number' && s < i ? depth[s] : 0)));
     const inPos = c.inputs.map((n, i) => ({ x: 70, y: 50 + i * 90 }));
     const srcPos = s => typeof s === 'number' ? pos[s].out : inPos[c.inputs.indexOf(s)];
     // place column by column so wires from earlier columns are already known
     c.gates.map((_, i) => i).sort((a, b) => depth[a] - depth[b] || a - b).forEach(i => {
         const g = c.gates[i];
-        const srcs = g.src.slice(0, TYPES[g.type].n);
-        let y = srcs.reduce((t, s) => t + srcPos(s).y, 0) / srcs.length;
+        const srcs = g.src.slice(0, TYPES[g.type].n).filter(s => typeof s !== 'number' || s < i);
+        let y = srcs.length ? srcs.reduce((t, s) => t + srcPos(s).y, 0) / srcs.length : 50;
         const col = columns[depth[i]] = columns[depth[i]] || [];
         // earlier outputs that travel past this column, so a gate must not sit on their wire
         const passing = pos.filter((p, j) => p && depth[j] < depth[i] && c.gates.some((h, k) => depth[k] > depth[i] && h.src.slice(0, TYPES[h.type].n).includes(j))).map(p => p.y);
@@ -336,24 +359,32 @@ function drawCircuit(stage, c, bits, onToggle) {
     const lampX = 30 + (Math.max(0, ...depth) + 1) * 140 + 10;
     const lampYs = [];
     outs.forEach(i => { let y = pos[i].y; while (lampYs.some(o => Math.abs(o - y) < 62)) y += 62; lampYs.push(y); });
-    const height = Math.max(...inPos.map(p => p.y), ...pos.map(p => p.y), ...lampYs) + 55;
+    // feedback wires run back along their own lanes under the circuit
+    const floor = Math.max(...inPos.map(p => p.y), ...pos.map(p => p.y), ...lampYs) + 50;
+    const lanes = c.gates.reduce((t, x, i) => t + x.src.slice(0, TYPES[x.type].n).filter(s => typeof s === 'number' && s >= i).length, 0);
+    const height = floor + (lanes ? lanes * 12 : 0) + 10;
+    const colour = (s, v) => shaky(s) ? '#fbbf24' : v ? '#4ade80' : '#64748b';
+    let lane = 0;
     const width = lampX + 70;
-    const wire = (a, b, v, mid) => `<path d="M${a.x} ${a.y} H${mid} V${b.y} H${b.x}" fill="none" stroke="${v ? '#4ade80' : '#64748b'}" stroke-width="3"/>`;
+    const wire = (a, b, stroke, mid) => `<path d="M${a.x} ${a.y} H${mid} V${b.y} H${b.x}" fill="none" stroke="${stroke}" stroke-width="3"/>`;
     let wires = '', parts = '';
     c.gates.forEach((g, i) => {
         const n = TYPES[g.type].n;
         g.src.slice(0, n).forEach((s, k) => {
             const to = { x: pos[i].x + (g.type.includes('OR') ? 9 : 0), y: pos[i].y + (n === 1 ? 0 : k ? 13 : -13) };
-            wires += wire(srcPos(s), to, value(s), pos[i].x - 22 - k * 10 - (i % 3) * 7);
+            if (typeof s === 'number' && s >= i) {
+                const from = pos[s].out;
+                wires += `<path d="M${from.x} ${from.y} H${from.x + 12 + (s % 3) * 5} V${floor + 12 * lane++} H${pos[i].x - 20 - k * 10} V${to.y} H${to.x}" fill="none" stroke="${colour(s, value(s))}" stroke-width="3" stroke-dasharray="8 4"/>`;
+            } else wires += wire(srcPos(s), to, colour(s, value(s)), pos[i].x - 22 - k * 10 - (i % 3) * 7);
         });
         parts += `<g transform="translate(${pos[i].x} ${pos[i].y - 25})">${shape(g.type).svg}</g>`
             + `<text x="${pos[i].x + 30}" y="${pos[i].y + 40}" fill="#e8eefc" font-size="12" text-anchor="middle">G${i + 1} ${g.type}</text>`;
     });
     outs.forEach((i, k) => {
-        const y = lampYs[k], v = out[i];
-        wires += wire(pos[i].out, { x: lampX - 18, y }, v, lampX - 34);
-        parts += (v ? `<circle cx="${lampX}" cy="${y}" r="25" fill="#fde047" opacity=".3"/>` : '')
-            + `<circle cx="${lampX}" cy="${y}" r="18" fill="${v ? '#fde047' : '#1f2937'}" stroke="#fff" stroke-width="2"/>`
+        const y = lampYs[k], v = unstable.includes(i) ? '?' : out[i];
+        wires += wire(pos[i].out, { x: lampX - 18, y }, colour(i, out[i]), lampX - 34);
+        parts += (v === 1 ? `<circle cx="${lampX}" cy="${y}" r="25" fill="#fde047" opacity=".3"/>` : '')
+            + `<circle cx="${lampX}" cy="${y}" r="18" fill="${v === '?' ? '#fbbf24' : v ? '#fde047' : '#1f2937'}" stroke="#fff" stroke-width="2"/>`
             + `<text x="${lampX}" y="${y + 6}" fill="${v ? '#000' : '#fff'}" font-size="17" font-weight="700" text-anchor="middle">${v}</text>`
             + `<text x="${lampX + 30}" y="${y + 5}" fill="#fff" font-size="13">${esc(outputName(c, i, outs))}</text>`;
     });
@@ -441,24 +472,59 @@ const g = (type, a, b) => ({ type, src: [a, b === undefined ? a : b] });
 const PRESETS = {
     'Half adder': { count: 2, gates: [g('XOR', 'A', 'B'), g('AND', 'A', 'B')], names: { 0: 'Sum', 1: 'Carry' } },
     'Full adder': { count: 3, gates: [g('XOR', 'A', 'B'), g('XOR', 0, 'C'), g('AND', 'A', 'B'), g('AND', 0, 'C'), g('OR', 2, 3)], names: { 1: 'Sum', 4: 'Carry' } },
-    'Majority vote': { count: 3, gates: [g('AND', 'A', 'B'), g('AND', 'B', 'C'), g('AND', 'A', 'C'), g('OR', 0, 1), g('OR', 3, 2)] }
+    'Majority vote': { count: 3, gates: [g('AND', 'A', 'B'), g('AND', 'B', 'C'), g('AND', 'A', 'C'), g('OR', 0, 1), g('OR', 3, 2)] },
+    'SR latch': { count: 2, gates: [g('NOR', 'B', 1), g('NOR', 'A', 0)], names: { 0: 'Q', 1: "Q'" }, start: [0, 1], note: 'A is Set, B is Reset. Turn one on and off again: the latch remembers it.' },
+    'D latch': { count: 2, gates: [g('NOT', 'A'), g('AND', 'A', 'B'), g('AND', 0, 'B'), g('NOR', 2, 4), g('NOR', 1, 3)], names: { 3: 'Q', 4: "Q'" }, start: [1, 0, 0, 0, 1], note: 'A is Data, B is Enable. Q follows A while B is on, then holds its value.' },
+    'Oscillator': { count: 1, gates: [g('NAND', 'A', 2), g('NOT', 0), g('NOT', 1)], names: { 2: 'Out' }, note: 'Turn A on: the loop never settles, so the output keeps flipping.' }
 };
 let circuit, circuitName = 'Custom circuit';
+let memory = [], unstable = [], steps = [];
 const builderBits = [0, 0, 0, 0];
 const letters = n => ['A', 'B', 'C', 'D'].slice(0, n);
 function loadPreset(name) {
     const p = PRESETS[name];
     circuit = { inputs: letters(p.count), gates: p.gates.map(x => ({ type: x.type, src: x.src.slice() })), names: Object.assign({}, p.names) };
     circuitName = name;
+    circuit.note = p.note;
+    circuit.start = p.start;
+    if (p.start) builderBits.fill(0);
+    resetMemory();
     renderBuilder();
 }
-function edited() { circuit.names = {}; circuitName = 'Custom circuit'; renderBuilder(); }
+function edited() { circuit.names = {}; circuit.note = circuit.start = undefined; circuitName = 'Custom circuit'; resetMemory(); renderBuilder(); }
+function resetMemory() {
+    if (circuit.start) builderBits.fill(0);
+    memory = (circuit.start || []).slice();
+    steps = [];
+    step();
+}
+// work out the circuit after an input change and remember the result
+function step() {
+    const bits = builderBits.slice(0, circuit.inputs.length);
+    const result = settle(circuit, bits, memory);
+    memory = result.out;
+    unstable = result.unstable;
+    steps.push({ bits, out: result.out.slice(), unstable });
+    if (steps.length > 12) steps.shift();
+}
 function renderDrawing() {
     const bits = builderBits.slice(0, circuit.inputs.length);
-    const again = () => { bits.forEach((v, i) => builderBits[i] = v); renderDrawing(); };
-    drawCircuit($('builder_stage'), circuit, bits, again);
-    drawTable($('builder_table'), circuit, bits, again);
+    const loop = hasFeedback(circuit);
+    const again = () => { bits.forEach((v, i) => builderBits[i] = v); step(); renderDrawing(); };
+    const value = s => typeof s === 'number' ? memory[s] : bits[circuit.inputs.indexOf(s)];
+    drawCircuit($('builder_stage'), circuit, bits, again, { out: memory, value, unstable });
+    $('reset_memory').hidden = !loop;
+    $('builder_hint').textContent = loop
+        ? (unstable.length ? 'Unstable: this feedback loop keeps changing, so ? is shown. ' : '') + (circuit.note || 'This circuit has feedback (dashed wires). Flip the inputs and the table below records each step.')
+        : 'Click an input switch, or a truth table row, to change the inputs.';
+    if (!loop) return drawTable($('builder_table'), circuit, bits, again);
+    // no fixed truth table exists with feedback, so show what happened step by step
+    const outs = outputsOf(circuit);
+    $('builder_table').innerHTML = '<table><thead><tr>' + ['Step'].concat(circuit.inputs, outs.map(i => outputName(circuit, i, outs))).map(h => `<th>${esc(h)}</th>`).join('') + '</tr></thead><tbody>'
+        + steps.map((s, n) => `<tr class="${n === steps.length - 1 ? 'on' : ''}"><td>${n === steps.length - 1 ? 'Now' : n - steps.length + 1}</td>` + s.bits.concat(outs.map(i => s.unstable.includes(i) ? '?' : s.out[i])).map(v => `<td>${v}</td>`).join('') + '</tr>').join('')
+        + '</tbody></table>';
 }
+$('reset_memory').onclick = () => { resetMemory(); renderDrawing(); };
 function renderBuilder() {
     chips($('input_counts'), [2, 3, 4], circuit.inputs.length, n => {
         circuit.inputs = letters(n);
@@ -481,7 +547,7 @@ function renderBuilder() {
         };
         row.innerHTML = `<b>G${i + 1}</b>`;
         select(Object.keys(TYPES).map(t => [t, t]), x.type, `Gate ${i + 1} type`, v => x.type = v);
-        const sources = circuit.inputs.map(n => [n, 'Input ' + n]).concat(circuit.gates.slice(0, i).map((_, k) => [k, 'Output of G' + (k + 1)]));
+        const sources = circuit.inputs.map(n => [n, 'Input ' + n]).concat(circuit.gates.map((_, k) => [k, 'Output of G' + (k + 1) + (k === i ? ' (itself)' : k > i ? ' (feedback)' : '')]));
         for (let k = 0; k < TYPES[x.type].n; k++) {
             select(sources, x.src[k], `Gate ${i + 1} input ${k + 1}`, v => x.src[k] = isNaN(v) ? v : +v);
         }
